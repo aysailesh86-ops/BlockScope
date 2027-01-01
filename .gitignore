@@ -1,0 +1,4 @@
+blockscope
+*.o
+*.out
+sample.bin
