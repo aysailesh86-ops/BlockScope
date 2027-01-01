@@ -1,3 +1,4 @@
+
 #define _FILE_OFFSET_BITS 64
 
 #include <errno.h>
@@ -15,12 +16,21 @@ typedef struct {
 } Entry;
 
 typedef struct {
+    size_t original_block;
+    size_t duplicate_block;
+    size_t original_offset;
+    size_t duplicate_offset;
+    size_t length;
+} DuplicateOccurrence;
+
+typedef struct {
     size_t total_blocks;
     size_t unique_blocks;
     size_t duplicate_blocks;
     size_t duplicate_groups;
     size_t redundant_bytes;
     size_t boundary_changes;
+    DuplicateOccurrence *duplicates;
 } Report;
 
 static size_t block_length(size_t file_size, size_t block_size,
@@ -131,7 +141,7 @@ static int read_file(const char *path, unsigned char **buffer,
 }
 
 static int analyze(const unsigned char *data, size_t file_size,
-                   size_t block_size, int wrap, Report *report)
+                   size_t block_size, int wrap, int json, Report *report)
 {
     memset(report, 0, sizeof(*report));
 
@@ -178,8 +188,17 @@ static int analyze(const unsigned char *data, size_t file_size,
     }
 
     size_t entry_count = 0;
+    report->duplicates = calloc(blocks, sizeof(*report->duplicates));
+    if (report->duplicates == NULL) {
+        fprintf(stderr, "blockscope: out of memory for duplicate report\n");
+        free(slots);
+        free(entries);
+        return 0;
+    }
 
-    puts("Duplicate blocks:");
+    if (!json) {
+        puts("Duplicate blocks:");
+    }
     for (size_t i = 0; i < blocks; ++i) {
         const size_t length = block_length(file_size, block_size, i);
         const size_t offset = i * block_size;
@@ -209,16 +228,28 @@ static int analyze(const unsigned char *data, size_t file_size,
                                  entry->first_block);
 
                 ++report->duplicate_groups;
-                printf("  Group %zu: original block %zu, bytes "
-                       "[%zu, %zu]\n",
-                       report->duplicate_groups,
-                       entry->first_block,
-                       original_offset,
-                       original_offset + original_length - 1);
+                if (!json) {
+                    printf("  Group %zu: original block %zu, bytes "
+                           "[%zu, %zu]\n",
+                           report->duplicate_groups,
+                           entry->first_block,
+                           original_offset,
+                           original_offset + original_length - 1);
+                }
             }
 
-            printf("    duplicate block %zu, bytes [%zu, %zu]\n",
-                   i, offset, offset + length - 1);
+            if (!json) {
+                printf("    duplicate block %zu, bytes [%zu, %zu]\n",
+                       i, offset, offset + length - 1);
+            }
+
+            DuplicateOccurrence *occurrence =
+                &report->duplicates[report->duplicate_blocks];
+            occurrence->original_block = entry->first_block;
+            occurrence->duplicate_block = i;
+            occurrence->original_offset = entry->first_block * block_size;
+            occurrence->duplicate_offset = offset;
+            occurrence->length = length;
 
             ++entry->count;
             ++report->duplicate_blocks;
@@ -239,15 +270,77 @@ static int analyze(const unsigned char *data, size_t file_size,
     return 1;
 }
 
+static void json_write_string(const char *value)
+{
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
+        switch (*p) {
+        case '"':  fputs("\\\"", stdout); break;
+        case '\\': fputs("\\\\", stdout); break;
+        case '\b': fputs("\\b", stdout); break;
+        case '\f': fputs("\\f", stdout); break;
+        case '\n': fputs("\n", stdout); break;
+        case '\r': fputs("\\r", stdout); break;
+        case '\t': fputs("\\t", stdout); break;
+        default:
+            if (*p < 0x20) printf("\\u%04x", (unsigned int)*p);
+            else putchar(*p);
+        }
+    }
+    putchar('"');
+}
+
+static void print_json_report(const char *path, size_t file_size,
+                              size_t block_size, int wrap,
+                              const Report *report)
+{
+    const double saving = 100.0 * (double)report->redundant_bytes /
+                          (double)file_size;
+    puts("{");
+    fputs("  \"file\": ", stdout);
+    json_write_string(path);
+    printf(",\n  \"file_size_bytes\": %zu,", file_size);
+    printf("\n  \"block_size_bytes\": %zu,", block_size);
+    printf("\n  \"wrap_enabled\": %s,", wrap ? "true" : "false");
+    printf("\n  \"total_blocks\": %zu,", report->total_blocks);
+    printf("\n  \"unique_blocks\": %zu,", report->unique_blocks);
+    printf("\n  \"duplicate_blocks\": %zu,", report->duplicate_blocks);
+    printf("\n  \"duplicate_groups\": %zu,", report->duplicate_groups);
+    printf("\n  \"redundant_bytes\": %zu,", report->redundant_bytes);
+    printf("\n  \"estimated_unique_bytes\": %zu,",
+           file_size - report->redundant_bytes);
+    printf("\n  \"potential_savings_percent\": %.2f,", saving);
+    printf("\n  \"boundary_changes\": %zu,", report->boundary_changes);
+    fputs("\n  \"duplicates\": [", stdout);
+    for (size_t i = 0; i < report->duplicate_blocks; ++i) {
+        const DuplicateOccurrence *d = &report->duplicates[i];
+        printf("%s\n    {\n"
+               "      \"original_block\": %zu,\n"
+               "      \"duplicate_block\": %zu,\n"
+               "      \"original_offset\": %zu,\n"
+               "      \"duplicate_offset\": %zu,\n"
+               "      \"length_bytes\": %zu\n"
+               "    }",
+               i == 0 ? "" : ",", d->original_block, d->duplicate_block,
+               d->original_offset, d->duplicate_offset, d->length);
+    }
+    if (report->duplicate_blocks != 0) {
+        putchar('\n');
+        fputs("  ", stdout);
+    }
+    fputs("]\n}\n", stdout);
+}
+
 static void print_usage(const char *program)
 {
     fprintf(stderr,
-        "Usage: %s <file> <block-size> [--wrap]\n"
+        "Usage: %s <file> <block-size> [--wrap] [--json]\n"
         "\n"
         "Arguments:\n"
         "  file         Path to a file to analyze\n"
         "  block-size   Block size in bytes (positive integer)\n"
         "  --wrap       Also compare the last block with the first\n"
+        "  --json       Print a machine-readable JSON report\n"
         "\n"
         "Example:\n"
         "  %s sample.bin 4096\n",
@@ -256,7 +349,7 @@ static void print_usage(const char *program)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 && argc != 4) {
+    if (argc < 3 || argc > 5) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -264,7 +357,6 @@ int main(int argc, char **argv)
     errno = 0;
     char *end = NULL;
     const unsigned long long parsed = strtoull(argv[2], &end, 10);
-
     if (errno != 0 || argv[2][0] == '\0' || *end != '\0' ||
         parsed == 0 || parsed > SIZE_MAX) {
         fprintf(stderr, "blockscope: invalid block size '%s'\n", argv[2]);
@@ -272,12 +364,16 @@ int main(int argc, char **argv)
     }
 
     int wrap = 0;
-    if (argc == 4) {
-        if (strcmp(argv[3], "--wrap") != 0) {
+    int json = 0;
+    for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--wrap") == 0 && !wrap) {
+            wrap = 1;
+        } else if (strcmp(argv[i], "--json") == 0 && !json) {
+            json = 1;
+        } else {
             print_usage(argv[0]);
             return EXIT_FAILURE;
         }
-        wrap = 1;
     }
 
     unsigned char *data = NULL;
@@ -287,24 +383,29 @@ int main(int argc, char **argv)
     }
 
     Report report;
-    const int ok = analyze(data, file_size, (size_t)parsed, wrap, &report);
-
+    const int ok = analyze(data, file_size, (size_t)parsed,
+                           wrap, json, &report);
     if (ok) {
-        const double saving =
-            100.0 * (double)report.redundant_bytes / (double)file_size;
-
-        puts("\nSummary:");
-        printf("  File size             : %zu bytes\n", file_size);
-        printf("  Block size            : %zu bytes\n", (size_t)parsed);
-        printf("  Total blocks          : %zu\n", report.total_blocks);
-        printf("  Unique blocks         : %zu\n", report.unique_blocks);
-        printf("  Duplicate blocks      : %zu\n", report.duplicate_blocks);
-        printf("  Duplicate groups      : %zu\n", report.duplicate_groups);
-        printf("  Redundant bytes       : %zu\n", report.redundant_bytes);
-        printf("  Estimated unique data : %zu bytes\n",
-               file_size - report.redundant_bytes);
-        printf("  Potential savings     : %.2f%%\n", saving);
-        printf("  Boundary changes      : %zu\n", report.boundary_changes);
+        if (json) {
+            print_json_report(argv[1], file_size, (size_t)parsed,
+                              wrap, &report);
+        } else {
+            const double saving =
+                100.0 * (double)report.redundant_bytes / (double)file_size;
+            puts("\nSummary:");
+            printf("  File size             : %zu bytes\n", file_size);
+            printf("  Block size            : %zu bytes\n", (size_t)parsed);
+            printf("  Total blocks          : %zu\n", report.total_blocks);
+            printf("  Unique blocks         : %zu\n", report.unique_blocks);
+            printf("  Duplicate blocks      : %zu\n", report.duplicate_blocks);
+            printf("  Duplicate groups      : %zu\n", report.duplicate_groups);
+            printf("  Redundant bytes       : %zu\n", report.redundant_bytes);
+            printf("  Estimated unique data : %zu bytes\n",
+                   file_size - report.redundant_bytes);
+            printf("  Potential savings     : %.2f%%\n", saving);
+            printf("  Boundary changes      : %zu\n", report.boundary_changes);
+        }
+        free(report.duplicates);
     }
 
     free(data);
