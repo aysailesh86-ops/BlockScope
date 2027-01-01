@@ -1,0 +1,32 @@
+
+name: BlockScope CI
+
+on:
+  push:
+    branches: [main]
+
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make python3
+
+      - name: Compile BlockScope
+        run: make
+
+      - name: Run automated tests
+        run: make test
+
+      - name: Verify executable
+        run: ./blockscope --help || true
