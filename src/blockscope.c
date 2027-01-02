@@ -1,413 +1,49 @@
-
 #define _FILE_OFFSET_BITS 64
-
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct {
-    uint64_t hash;
-    size_t first_block;
-    size_t count;
-    size_t next; /* Entry index + 1; zero means end. */
-} Entry;
-
-typedef struct {
-    size_t original_block;
-    size_t duplicate_block;
-    size_t original_offset;
-    size_t duplicate_offset;
-    size_t length;
-} DuplicateOccurrence;
-
-typedef struct {
-    size_t total_blocks;
-    size_t unique_blocks;
-    size_t duplicate_blocks;
-    size_t duplicate_groups;
-    size_t redundant_bytes;
-    size_t boundary_changes;
-    DuplicateOccurrence *duplicates;
-} Report;
-
-static size_t block_length(size_t file_size, size_t block_size,
-                           size_t block_index)
-{
-    const size_t offset = block_index * block_size;
-    const size_t remaining = file_size - offset;
-    return remaining < block_size ? remaining : block_size;
-}
-
-static uint64_t fnv1a64(const unsigned char *data, size_t length)
-{
-    uint64_t hash = UINT64_C(14695981039346656037);
-
-    for (size_t i = 0; i < length; ++i) {
-        hash ^= data[i];
-        hash *= UINT64_C(1099511628211);
-    }
-
-    return hash;
-}
-
-static size_t table_slot(uint64_t hash, size_t mask)
-{
-    /* SplitMix64 finalizer: distributes FNV hashes across table slots. */
-    hash ^= hash >> 30;
-    hash *= UINT64_C(0xbf58476d1ce4e5b9);
-    hash ^= hash >> 27;
-    hash *= UINT64_C(0x94d049bb133111eb);
-    hash ^= hash >> 31;
-    return (size_t)hash & mask;
-}
-
-static int blocks_equal(const unsigned char *data,
-                        size_t file_size,
-                        size_t block_size,
-                        size_t a,
-                        size_t b)
-{
-    const size_t a_len = block_length(file_size, block_size, a);
-    const size_t b_len = block_length(file_size, block_size, b);
-
-    return a_len == b_len &&
-           memcmp(data + a * block_size,
-                  data + b * block_size, a_len) == 0;
-}
-
-static int read_file(const char *path, unsigned char **buffer,
-                     size_t *length)
-{
-    FILE *file = fopen(path, "rb");
-    if (file == NULL) {
-        fprintf(stderr, "blockscope: cannot open '%s': %s\n",
-                path, strerror(errno));
-        return 0;
-    }
-
-    if (fseek(file, 0, SEEK_END) != 0) {
-        fprintf(stderr, "blockscope: cannot seek '%s'\n", path);
-        fclose(file);
-        return 0;
-    }
-
-    const long end = ftell(file);
-    if (end < 0) {
-        fprintf(stderr, "blockscope: cannot determine file size for '%s'\n",
-                path);
-        fclose(file);
-        return 0;
-    }
-
-    if ((uintmax_t)end > (uintmax_t)SIZE_MAX) {
-        fprintf(stderr, "blockscope: file is too large for this platform\n");
-        fclose(file);
-        return 0;
-    }
-
-    const size_t size = (size_t)end;
-    if (size == 0) {
-        fprintf(stderr, "blockscope: '%s' is empty\n", path);
-        fclose(file);
-        return 0;
-    }
-
-    unsigned char *data = malloc(size);
-    if (data == NULL) {
-        fprintf(stderr, "blockscope: unable to allocate %zu bytes\n", size);
-        fclose(file);
-        return 0;
-    }
-
-    rewind(file);
-    const size_t read_count = fread(data, 1, size, file);
-    if (read_count != size || ferror(file)) {
-        fprintf(stderr, "blockscope: failed while reading '%s'\n", path);
-        free(data);
-        fclose(file);
-        return 0;
-    }
-
-    if (fclose(file) != 0) {
-        fprintf(stderr, "blockscope: warning: error closing '%s'\n", path);
-    }
-
-    *buffer = data;
-    *length = size;
-    return 1;
-}
-
-static int analyze(const unsigned char *data, size_t file_size,
-                   size_t block_size, int wrap, int json, Report *report)
-{
-    memset(report, 0, sizeof(*report));
-
-    const size_t blocks = 1 + (file_size - 1) / block_size;
-    report->total_blocks = blocks;
-
-    if (blocks > SIZE_MAX / 2) {
-        fprintf(stderr, "blockscope: too many blocks for hash table\n");
-        return 0;
-    }
-
-    size_t capacity = 16;
-    while (capacity < blocks * 2) {
-        if (capacity > SIZE_MAX / 2) {
-            fprintf(stderr, "blockscope: hash table capacity overflow\n");
-            return 0;
-        }
-        capacity *= 2;
-    }
-
-    if (capacity > SIZE_MAX / sizeof(size_t) ||
-        blocks > SIZE_MAX / sizeof(Entry)) {
-        fprintf(stderr, "blockscope: allocation size overflow\n");
-        return 0;
-    }
-
-    size_t *slots = calloc(capacity, sizeof(*slots));
-    Entry *entries = calloc(blocks, sizeof(*entries));
-    if (slots == NULL || entries == NULL) {
-        fprintf(stderr, "blockscope: out of memory\n");
-        free(slots);
-        free(entries);
-        return 0;
-    }
-
-    const size_t comparisons = wrap ? blocks : blocks - (blocks > 0);
-    if (blocks > 1) {
-        for (size_t i = 0; i < comparisons; ++i) {
-            const size_t next = (i + 1) % blocks;
-            if (!blocks_equal(data, file_size, block_size, i, next)) {
-                ++report->boundary_changes;
-            }
-        }
-    }
-
-    size_t entry_count = 0;
-    report->duplicates = calloc(blocks, sizeof(*report->duplicates));
-    if (report->duplicates == NULL) {
-        fprintf(stderr, "blockscope: out of memory for duplicate report\n");
-        free(slots);
-        free(entries);
-        return 0;
-    }
-
-    if (!json) {
-        puts("Duplicate blocks:");
-    }
-    for (size_t i = 0; i < blocks; ++i) {
-        const size_t length = block_length(file_size, block_size, i);
-        const size_t offset = i * block_size;
-        const uint64_t hash = fnv1a64(data + offset, length);
-        const size_t slot = table_slot(hash, capacity - 1);
-
-        size_t found = SIZE_MAX;
-        for (size_t link = slots[slot]; link != 0;
-             link = entries[link - 1].next) {
-            Entry *candidate = &entries[link - 1];
-            if (candidate->hash == hash &&
-                blocks_equal(data, file_size, block_size,
-                             candidate->first_block, i)) {
-                found = link - 1;
-                break;
-            }
-        }
-
-        if (found != SIZE_MAX) {
-            Entry *entry = &entries[found];
-
-            if (entry->count == 1) {
-                const size_t original_offset =
-                    entry->first_block * block_size;
-                const size_t original_length =
-                    block_length(file_size, block_size,
-                                 entry->first_block);
-
-                ++report->duplicate_groups;
-                if (!json) {
-                    printf("  Group %zu: original block %zu, bytes "
-                           "[%zu, %zu]\n",
-                           report->duplicate_groups,
-                           entry->first_block,
-                           original_offset,
-                           original_offset + original_length - 1);
-                }
-            }
-
-            if (!json) {
-                printf("    duplicate block %zu, bytes [%zu, %zu]\n",
-                       i, offset, offset + length - 1);
-            }
-
-            DuplicateOccurrence *occurrence =
-                &report->duplicates[report->duplicate_blocks];
-            occurrence->original_block = entry->first_block;
-            occurrence->duplicate_block = i;
-            occurrence->original_offset = entry->first_block * block_size;
-            occurrence->duplicate_offset = offset;
-            occurrence->length = length;
-
-            ++entry->count;
-            ++report->duplicate_blocks;
-            report->redundant_bytes += length;
-        } else {
-            Entry *entry = &entries[entry_count];
-            entry->hash = hash;
-            entry->first_block = i;
-            entry->count = 1;
-            entry->next = slots[slot];
-            slots[slot] = ++entry_count;
-        }
-    }
-
-    report->unique_blocks = entry_count;
-    free(slots);
-    free(entries);
-    return 1;
-}
-
-static void json_write_string(const char *value)
-{
-    putchar('"');
-    for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
-        switch (*p) {
-        case '"':  fputs("\\\"", stdout); break;
-        case '\\': fputs("\\\\", stdout); break;
-        case '\b': fputs("\\b", stdout); break;
-        case '\f': fputs("\\f", stdout); break;
-        case '\n': fputs("\n", stdout); break;
-        case '\r': fputs("\\r", stdout); break;
-        case '\t': fputs("\\t", stdout); break;
-        default:
-            if (*p < 0x20) printf("\\u%04x", (unsigned int)*p);
-            else putchar(*p);
-        }
-    }
-    putchar('"');
-}
-
-static void print_json_report(const char *path, size_t file_size,
-                              size_t block_size, int wrap,
-                              const Report *report)
-{
-    const double saving = 100.0 * (double)report->redundant_bytes /
-                          (double)file_size;
-    puts("{");
-    fputs("  \"file\": ", stdout);
-    json_write_string(path);
-    printf(",\n  \"file_size_bytes\": %zu,", file_size);
-    printf("\n  \"block_size_bytes\": %zu,", block_size);
-    printf("\n  \"wrap_enabled\": %s,", wrap ? "true" : "false");
-    printf("\n  \"total_blocks\": %zu,", report->total_blocks);
-    printf("\n  \"unique_blocks\": %zu,", report->unique_blocks);
-    printf("\n  \"duplicate_blocks\": %zu,", report->duplicate_blocks);
-    printf("\n  \"duplicate_groups\": %zu,", report->duplicate_groups);
-    printf("\n  \"redundant_bytes\": %zu,", report->redundant_bytes);
-    printf("\n  \"estimated_unique_bytes\": %zu,",
-           file_size - report->redundant_bytes);
-    printf("\n  \"potential_savings_percent\": %.2f,", saving);
-    printf("\n  \"boundary_changes\": %zu,", report->boundary_changes);
-    fputs("\n  \"duplicates\": [", stdout);
-    for (size_t i = 0; i < report->duplicate_blocks; ++i) {
-        const DuplicateOccurrence *d = &report->duplicates[i];
-        printf("%s\n    {\n"
-               "      \"original_block\": %zu,\n"
-               "      \"duplicate_block\": %zu,\n"
-               "      \"original_offset\": %zu,\n"
-               "      \"duplicate_offset\": %zu,\n"
-               "      \"length_bytes\": %zu\n"
-               "    }",
-               i == 0 ? "" : ",", d->original_block, d->duplicate_block,
-               d->original_offset, d->duplicate_offset, d->length);
-    }
-    if (report->duplicate_blocks != 0) {
-        putchar('\n');
-        fputs("  ", stdout);
-    }
-    fputs("]\n}\n", stdout);
-}
-
-static void print_usage(const char *program)
-{
-    fprintf(stderr,
-        "Usage: %s <file> <block-size> [--wrap] [--json]\n"
-        "\n"
-        "Arguments:\n"
-        "  file         Path to a file to analyze\n"
-        "  block-size   Block size in bytes (positive integer)\n"
-        "  --wrap       Also compare the last block with the first\n"
-        "  --json       Print a machine-readable JSON report\n"
-        "\n"
-        "Example:\n"
-        "  %s sample.bin 4096\n",
-        program, program);
-}
-
-int main(int argc, char **argv)
-{
-    if (argc < 3 || argc > 5) {
-        print_usage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    errno = 0;
-    char *end = NULL;
-    const unsigned long long parsed = strtoull(argv[2], &end, 10);
-    if (errno != 0 || argv[2][0] == '\0' || *end != '\0' ||
-        parsed == 0 || parsed > SIZE_MAX) {
-        fprintf(stderr, "blockscope: invalid block size '%s'\n", argv[2]);
-        return EXIT_FAILURE;
-    }
-
-    int wrap = 0;
-    int json = 0;
-    for (int i = 3; i < argc; ++i) {
-        if (strcmp(argv[i], "--wrap") == 0 && !wrap) {
-            wrap = 1;
-        } else if (strcmp(argv[i], "--json") == 0 && !json) {
-            json = 1;
-        } else {
-            print_usage(argv[0]);
-            return EXIT_FAILURE;
-        }
-    }
-
-    unsigned char *data = NULL;
-    size_t file_size = 0;
-    if (!read_file(argv[1], &data, &file_size)) {
-        return EXIT_FAILURE;
-    }
-
-    Report report;
-    const int ok = analyze(data, file_size, (size_t)parsed,
-                           wrap, json, &report);
-    if (ok) {
-        if (json) {
-            print_json_report(argv[1], file_size, (size_t)parsed,
-                              wrap, &report);
-        } else {
-            const double saving =
-                100.0 * (double)report.redundant_bytes / (double)file_size;
-            puts("\nSummary:");
-            printf("  File size             : %zu bytes\n", file_size);
-            printf("  Block size            : %zu bytes\n", (size_t)parsed);
-            printf("  Total blocks          : %zu\n", report.total_blocks);
-            printf("  Unique blocks         : %zu\n", report.unique_blocks);
-            printf("  Duplicate blocks      : %zu\n", report.duplicate_blocks);
-            printf("  Duplicate groups      : %zu\n", report.duplicate_groups);
-            printf("  Redundant bytes       : %zu\n", report.redundant_bytes);
-            printf("  Estimated unique data : %zu bytes\n",
-                   file_size - report.redundant_bytes);
-            printf("  Potential savings     : %.2f%%\n", saving);
-            printf("  Boundary changes      : %zu\n", report.boundary_changes);
-        }
-        free(report.duplicates);
-    }
-
-    free(data);
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
-}
+#define VERSION "2.0.0"
+typedef struct { uint64_t hash, pos; size_t first,len,count,next; } Entry;
+typedef struct { size_t total,unique,duplicate,groups,boundary; uint64_t redundant; } Report;
+static uint64_t hash_data(const unsigned char*p,size_t n){uint64_t h=UINT64_C(14695981039346656037);for(size_t i=0;i<n;i++){h^=p[i];h*=UINT64_C(1099511628211);}return h;}
+static size_t slot(uint64_t h,size_t m){h^=h>>30;h*=UINT64_C(0xbf58476d1ce4e5b9);h^=h>>27;h*=UINT64_C(0x94d049bb133111eb);h^=h>>31;return(size_t)h&m;}
+static int equal_spool(FILE*f,uint64_t pos,const unsigned char*p,size_t n,unsigned char*t){if(pos>(uint64_t)LONG_MAX||fseek(f,(long)pos,SEEK_SET))return 0;return fread(t,1,n,f)==n&&!memcmp(t,p,n);}
+static void js(const char*s){putchar('"');for(const unsigned char*p=(const unsigned char*)s;*p;p++){switch(*p){case '"':fputs("\\\"",stdout);break;case '\\':fputs("\\\\",stdout);break;case '\n':fputs("\\n",stdout);break;case '\r':fputs("\\r",stdout);break;case '\t':fputs("\\t",stdout);break;default:if(*p<32)printf("\\u%04x",*p);else putchar(*p);}}putchar('"');}
+static void csvs(const char*s){putchar('"');for(;*s;s++){if(*s=='"')putchar('"');putchar(*s);}putchar('"');}
+static int analyze(FILE*in,uint64_t size,size_t bs,int wrap,int mode,Report*r,FILE*sp,FILE*dp){
+memset(r,0,sizeof(*r));uint64_t nb=1+(size-1)/bs;if(nb>(uint64_t)SIZE_MAX/2)return 0;size_t blocks=(size_t)nb,cap=16;size_t buffer_size=bs<(size_t)size?bs:(size_t)size;while(cap<blocks*2){if(cap>SIZE_MAX/2)return 0;cap*=2;}
+if(cap>SIZE_MAX/sizeof(size_t)||blocks>SIZE_MAX/sizeof(Entry))return 0;
+size_t*tab=calloc(cap,sizeof(*tab));Entry*e=calloc(blocks,sizeof(*e));unsigned char*c=malloc(buffer_size),*t=malloc(buffer_size),*p=malloc(buffer_size),*first=malloc(buffer_size);
+if(!tab||!e||!c||!t||!p||!first)goto fail;
+size_t ec=0,plen=0,flen=0;uint64_t off=0,end=0;if(!mode)puts("Duplicate blocks:");
+for(size_t i=0;i<blocks;i++){size_t n=(size-off)<bs?(size_t)(size-off):bs;if(fread(c,1,n,in)!=n)goto fail;
+if(!i){memcpy(first,c,n);flen=n;}if(i&&(plen!=n||memcmp(p,c,n)))r->boundary++;
+uint64_t h=hash_data(c,n);size_t s=slot(h,cap-1),found=SIZE_MAX;
+for(size_t q=tab[s];q;q=e[q-1].next){Entry*x=&e[q-1];if(x->hash==h&&x->len==n&&equal_spool(sp,x->pos,c,n,t)){found=q-1;break;}}
+if(found!=SIZE_MAX){Entry*x=&e[found];if(x->count==1){r->groups++;if(!mode)printf("  Group %zu: original block %zu\n",r->groups,x->first);}
+if(fprintf(dp,"%zu,%zu,%" PRIu64 ",%" PRIu64 ",%zu\n",x->first,i,(uint64_t)x->first*bs,off,n)<0)goto fail;
+if(!mode)printf("    duplicate block %zu\n",i);x->count++;r->duplicate++;r->redundant+=n;
+}else{if(end>(uint64_t)LONG_MAX||fseek(sp,(long)end,SEEK_SET)||fwrite(c,1,n,sp)!=n)goto fail;
+e[ec]=(Entry){h,end,i,n,1,tab[s]};tab[s]=++ec;end+=n;}
+memcpy(p,c,n);plen=n;off+=n;}
+if(wrap&&blocks>1&&(plen!=flen||memcmp(p,first,flen)))r->boundary++;
+r->total=blocks;r->unique=ec;free(tab);free(e);free(c);free(t);free(p);free(first);return 1;
+fail:fputs("blockscope: analysis failed (I/O or memory error)\n",stderr);free(tab);free(e);free(c);free(t);free(p);free(first);return 0;}
+static void jsonout(const char*path,uint64_t size,size_t bs,int wrap,const Report*r,FILE*d){
+printf("{\n \"version\":\"%s\",\n \"file\":",VERSION);js(path);
+printf(",\n \"file_size_bytes\":%" PRIu64 ",\n \"block_size_bytes\":%zu,\n \"wrap_enabled\":%s,\n \"total_blocks\":%zu,\n \"unique_blocks\":%zu,\n \"duplicate_blocks\":%zu,\n \"duplicate_groups\":%zu,\n \"redundant_bytes\":%" PRIu64 ",\n \"estimated_unique_bytes\":%" PRIu64 ",\n \"potential_savings_percent\":%.2f,\n \"boundary_changes\":%zu,\n \"duplicates\":[",size,bs,wrap?"true":"false",r->total,r->unique,r->duplicate,r->groups,r->redundant,size-r->redundant,100.0*(double)r->redundant/(double)size,r->boundary);
+rewind(d);char line[256];size_t k=0;while(fgets(line,sizeof line,d)){size_t a,b,n;uint64_t x,y;if(sscanf(line,"%zu,%zu,%" SCNu64 ",%" SCNu64 ",%zu",&a,&b,&x,&y,&n)==5)printf("%s\n  {\"original_block\":%zu,\"duplicate_block\":%zu,\"original_offset\":%" PRIu64 ",\"duplicate_offset\":%" PRIu64 ",\"length_bytes\":%zu}",k++?",":"",a,b,x,y,n);}puts(k?"\n ]\n}":" ]\n}");}
+static void csvout(const char*path,uint64_t size,const Report*r,FILE*d){puts("record_type,file,original_block,duplicate_block,original_offset,duplicate_offset,length_bytes,metric,value");rewind(d);char line[256];while(fgets(line,sizeof line,d)){size_t a,b,n;uint64_t x,y;if(sscanf(line,"%zu,%zu,%" SCNu64 ",%" SCNu64 ",%zu",&a,&b,&x,&y,&n)==5){fputs("duplicate,",stdout);csvs(path);printf(",%zu,%zu,%" PRIu64 ",%" PRIu64 ",%zu,,\n",a,b,x,y,n);}}
+const char*names[]={"total_blocks","unique_blocks","duplicate_blocks","duplicate_groups","redundant_bytes","boundary_changes","potential_savings_percent"};char v[7][64];snprintf(v[0],64,"%zu",r->total);snprintf(v[1],64,"%zu",r->unique);snprintf(v[2],64,"%zu",r->duplicate);snprintf(v[3],64,"%zu",r->groups);snprintf(v[4],64,"%" PRIu64,r->redundant);snprintf(v[5],64,"%zu",r->boundary);snprintf(v[6],64,"%.2f",100.0*(double)r->redundant/(double)size);for(size_t i=0;i<7;i++){fputs("summary,",stdout);csvs(path);printf(",,,,,,%s,%s\n",names[i],v[i]);}}
+static void usage(const char*p){fprintf(stderr,"BlockScope %s - streaming binary redundancy analyzer\nUsage: %s <file> <block-size> [--wrap] [--json | --csv]\nOptions: --wrap, --json, --csv, -h/--help, -v/--version\n",VERSION,p);}
+int main(int argc,char**argv){if(argc==2&&(!strcmp(argv[1],"--help")||!strcmp(argv[1],"-h"))){usage(argv[0]);return 0;}if(argc==2&&(!strcmp(argv[1],"--version")||!strcmp(argv[1],"-v"))){puts("BlockScope " VERSION);return 0;}if(argc<3||argc>5){usage(argv[0]);return 1;}
+errno=0;char*end=NULL;unsigned long long v=strtoull(argv[2],&end,10);if(errno||!argv[2][0]||argv[2][0]=='-'||*end||!v||v>(unsigned long long)SIZE_MAX){fputs("blockscope: invalid block size\n",stderr);return 1;}
+int wrap=0,mode=0;for(int i=3;i<argc;i++){if(!strcmp(argv[i],"--wrap")&&!wrap)wrap=1;else if(!strcmp(argv[i],"--json")&&!mode)mode=1;else if(!strcmp(argv[i],"--csv")&&!mode)mode=2;else{fprintf(stderr,"blockscope: invalid/conflicting option %s\n",argv[i]);return 1;}}
+FILE*in=fopen(argv[1],"rb");if(!in){fprintf(stderr,"blockscope: %s\n",strerror(errno));return 1;}if(fseek(in,0,SEEK_END)){fclose(in);return 1;}long z=ftell(in);if(z<=0||fseek(in,0,SEEK_SET)){fputs("blockscope: empty file or size error\n",stderr);fclose(in);return 1;}
+FILE*sp=tmpfile(),*dp=tmpfile();if(!sp||!dp){fputs("blockscope: temporary storage unavailable\n",stderr);if(sp)fclose(sp);if(dp)fclose(dp);fclose(in);return 1;}
+uint64_t size=(uint64_t)z;Report r;int ok=analyze(in,size,(size_t)v,wrap,mode,&r,sp,dp);fclose(in);if(ok){if(mode==1)jsonout(argv[1],size,(size_t)v,wrap,&r,dp);else if(mode==2)csvout(argv[1],size,&r,dp);else{printf("BlockScope %s\nFile size: %" PRIu64 "\nBlock size: %zu\nBlocks: %zu\nUnique: %zu\nDuplicates: %zu\nDuplicate groups: %zu\nRedundant bytes: %" PRIu64 "\nPotential savings: %.2f%%\nBoundary changes: %zu\nWrap: %s\n",VERSION,size,(size_t)v,r.total,r.unique,r.duplicate,r.groups,r.redundant,100.0*(double)r.redundant/(double)size,r.boundary,wrap?"on":"off");}}
+fclose(sp);fclose(dp);return ok?0:1;}
