@@ -279,7 +279,7 @@ static void json_write_string(const char *value)
         case '\\': fputs("\\\\", stdout); break;
         case '\b': fputs("\\b", stdout); break;
         case '\f': fputs("\\f", stdout); break;
-        case '\n': fputs("\n", stdout); break;
+        case '\n': fputs("\\n", stdout); break;
         case '\r': fputs("\\r", stdout); break;
         case '\t': fputs("\\t", stdout); break;
         default:
@@ -349,6 +349,12 @@ static void print_usage(const char *program)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && (strcmp(argv[1], "--help") == 0 ||
+                      strcmp(argv[1], "-h") == 0)) {
+        print_usage(argv[0]);
+        return EXIT_SUCCESS;
+    }
+
     if (argc < 3 || argc > 5) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
