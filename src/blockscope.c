@@ -15,9 +15,9 @@ static int equal_spool(FILE*f,uint64_t pos,const unsigned char*p,size_t n,unsign
 static void js(const char*s){putchar('"');for(const unsigned char*p=(const unsigned char*)s;*p;p++){switch(*p){case '"':fputs("\\\"",stdout);break;case '\\':fputs("\\\\",stdout);break;case '\n':fputs("\\n",stdout);break;case '\r':fputs("\\r",stdout);break;case '\t':fputs("\\t",stdout);break;default:if(*p<32)printf("\\u%04x",*p);else putchar(*p);}}putchar('"');}
 static void csvs(const char*s){putchar('"');for(;*s;s++){if(*s=='"')putchar('"');putchar(*s);}putchar('"');}
 static int analyze(FILE*in,uint64_t size,size_t bs,int wrap,int mode,Report*r,FILE*sp,FILE*dp){
-memset(r,0,sizeof(*r));uint64_t nb=1+(size-1)/bs;if(nb>(uint64_t)SIZE_MAX/2)return 0;size_t blocks=(size_t)nb,cap=16;while(cap<blocks*2){if(cap>SIZE_MAX/2)return 0;cap*=2;}
+memset(r,0,sizeof(*r));uint64_t nb=1+(size-1)/bs;if(nb>(uint64_t)SIZE_MAX/2)return 0;size_t blocks=(size_t)nb,cap=16;size_t buffer_size=bs<(size_t)size?bs:(size_t)size;while(cap<blocks*2){if(cap>SIZE_MAX/2)return 0;cap*=2;}
 if(cap>SIZE_MAX/sizeof(size_t)||blocks>SIZE_MAX/sizeof(Entry))return 0;
-size_t*tab=calloc(cap,sizeof(*tab));Entry*e=calloc(blocks,sizeof(*e));unsigned char*c=malloc(bs),*t=malloc(bs),*p=malloc(bs),*first=malloc(bs);
+size_t*tab=calloc(cap,sizeof(*tab));Entry*e=calloc(blocks,sizeof(*e));unsigned char*c=malloc(buffer_size),*t=malloc(buffer_size),*p=malloc(buffer_size),*first=malloc(buffer_size);
 if(!tab||!e||!c||!t||!p||!first)goto fail;
 size_t ec=0,plen=0,flen=0;uint64_t off=0,end=0;if(!mode)puts("Duplicate blocks:");
 for(size_t i=0;i<blocks;i++){size_t n=(size-off)<bs?(size_t)(size-off):bs;if(fread(c,1,n,in)!=n)goto fail;
@@ -41,7 +41,7 @@ static void csvout(const char*path,uint64_t size,const Report*r,FILE*d){puts("re
 const char*names[]={"total_blocks","unique_blocks","duplicate_blocks","duplicate_groups","redundant_bytes","boundary_changes","potential_savings_percent"};char v[7][64];snprintf(v[0],64,"%zu",r->total);snprintf(v[1],64,"%zu",r->unique);snprintf(v[2],64,"%zu",r->duplicate);snprintf(v[3],64,"%zu",r->groups);snprintf(v[4],64,"%" PRIu64,r->redundant);snprintf(v[5],64,"%zu",r->boundary);snprintf(v[6],64,"%.2f",100.0*(double)r->redundant/(double)size);for(size_t i=0;i<7;i++){fputs("summary,",stdout);csvs(path);printf(",,,,,,%s,%s\n",names[i],v[i]);}}
 static void usage(const char*p){fprintf(stderr,"BlockScope %s - streaming binary redundancy analyzer\nUsage: %s <file> <block-size> [--wrap] [--json | --csv]\nOptions: --wrap, --json, --csv, -h/--help, -v/--version\n",VERSION,p);}
 int main(int argc,char**argv){if(argc==2&&(!strcmp(argv[1],"--help")||!strcmp(argv[1],"-h"))){usage(argv[0]);return 0;}if(argc==2&&(!strcmp(argv[1],"--version")||!strcmp(argv[1],"-v"))){puts("BlockScope " VERSION);return 0;}if(argc<3||argc>5){usage(argv[0]);return 1;}
-errno=0;char*end=NULL;unsigned long long v=strtoull(argv[2],&end,10);if(errno||!argv[2][0]||*end||!v||v>(unsigned long long)SIZE_MAX){fputs("blockscope: invalid block size\n",stderr);return 1;}
+errno=0;char*end=NULL;unsigned long long v=strtoull(argv[2],&end,10);if(errno||!argv[2][0]||argv[2][0]=='-'||*end||!v||v>(unsigned long long)SIZE_MAX){fputs("blockscope: invalid block size\n",stderr);return 1;}
 int wrap=0,mode=0;for(int i=3;i<argc;i++){if(!strcmp(argv[i],"--wrap")&&!wrap)wrap=1;else if(!strcmp(argv[i],"--json")&&!mode)mode=1;else if(!strcmp(argv[i],"--csv")&&!mode)mode=2;else{fprintf(stderr,"blockscope: invalid/conflicting option %s\n",argv[i]);return 1;}}
 FILE*in=fopen(argv[1],"rb");if(!in){fprintf(stderr,"blockscope: %s\n",strerror(errno));return 1;}if(fseek(in,0,SEEK_END)){fclose(in);return 1;}long z=ftell(in);if(z<=0||fseek(in,0,SEEK_SET)){fputs("blockscope: empty file or size error\n",stderr);fclose(in);return 1;}
 FILE*sp=tmpfile(),*dp=tmpfile();if(!sp||!dp){fputs("blockscope: temporary storage unavailable\n",stderr);if(sp)fclose(sp);if(dp)fclose(dp);fclose(in);return 1;}
