@@ -1,9 +1,9 @@
 name: BlockScope CI
 on:
   push:
-    branches: [main, v2.0.0-development]
+    branches: [main, v2.0.0-development, v3-v7-development]
   pull_request:
-    branches: [main, v2.0.0-development]
+    branches: [main, v2.0.0-development, v3-v7-development]
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -22,3 +22,5 @@ jobs:
         run: make test
       - name: Verify version
         run: ./blockscope --version
+      - name: Check benchmark harness
+        run: python3 -m py_compile bench/benchmark.py
