@@ -57,6 +57,19 @@ Examples:
 `--wrap` includes a comparison between the final block and the first block
 when calculating boundary changes. It does not affect duplicate detection.
 
+Use `--json` to emit a machine-readable JSON report for scripts and automation.
+The `--wrap` and `--json` options may be used together. Use `--help` for usage.
+
+## JSON automation example
+
+```sh
+./blockscope document.pdf 4096 --json > report.json
+```
+
+The JSON report includes file and block sizes, duplicate groups and locations,
+redundant bytes, estimated unique data, potential savings, and boundary changes.
+The output is suitable for parsing with tools such as Python or `jq`.
+
 ## Example
 
 Create a small test file containing three 4-byte blocks: `AAAA`, `BBBB`,
@@ -134,7 +147,7 @@ blockscope/
 ## Roadmap
 
 - [ ] Streaming analysis for large files.
-- [ ] JSON output for automation.
+- [x] JSON output for automation.
 - [ ] Configurable minimum/maximum block sizes.
 - [ ] Content-defined chunking for unaligned duplicates.
 - [ ] Export a deduplication manifest.
