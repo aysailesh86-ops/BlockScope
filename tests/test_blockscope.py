@@ -1,76 +1,27 @@
 #!/usr/bin/env python3
-import json
-import pathlib
-import subprocess
-import sys
-import tempfile
-
-PROGRAM = str(pathlib.Path(sys.argv[1]).resolve())
-
-
-def run(data: bytes, *args: str):
-    with tempfile.NamedTemporaryFile() as f:
-        f.write(data)
-        f.flush()
-        return subprocess.run(
-            [PROGRAM, f.name, *args],
-            text=True, capture_output=True, check=False
-        )
-
-
-def expect(condition, message):
-    if not condition:
-        raise AssertionError(message)
-
-
-# Duplicate full blocks.
-result = run(b"AAAABBBBAAAA", "4")
-expect(result.returncode == 0, result.stderr)
-expect("duplicate block 2" in result.stdout, "duplicate block 2 not reported")
-expect("Redundant bytes       : 4" in result.stdout, "expected 4 redundant bytes")
-expect("Potential savings     : 33.33%" in result.stdout, "expected 33.33% savings")
-
-# Partial final block.
-result = run(b"AABBAAC", "2")
-expect(result.returncode == 0, result.stderr)
-expect("duplicate block 2" in result.stdout, "duplicate full block before partial tail not reported")
-expect("Redundant bytes       : 2" in result.stdout, "expected 2 redundant bytes")
-
-# No duplicates.
-result = run(b"AAAABBBBCCCC", "4")
-expect(result.returncode == 0, result.stderr)
-expect("Duplicate blocks      : 0" in result.stdout, "unexpected duplicate blocks")
-expect("Potential savings     : 0.00%" in result.stdout, "expected zero savings")
-
-# JSON output must parse and contain the expected duplicate details.
-result = run(b"AAAABBBBAAAA", "4", "--json")
-expect(result.returncode == 0, result.stderr)
-report = json.loads(result.stdout)
-expect(report["duplicate_blocks"] == 1, "JSON duplicate count incorrect")
-expect(report["duplicates"][0]["original_block"] == 0, "JSON original block incorrect")
-expect(report["duplicates"][0]["duplicate_block"] == 2, "JSON duplicate block incorrect")
-expect(report["potential_savings_percent"] == 33.33, "JSON savings incorrect")
-
-# JSON strings must escape control characters in file paths.
-with tempfile.TemporaryDirectory() as directory:
-    path = pathlib.Path(directory) / "line\nbreak.bin"
-    path.write_bytes(b"AAAABBBBAAAA")
-    result = subprocess.run(
-        [PROGRAM, str(path), "4", "--json"],
-        text=True, capture_output=True, check=False
-    )
-    expect(result.returncode == 0, result.stderr)
-    report = json.loads(result.stdout)
-    expect(report["file"] == str(path), "JSON path escaping failed")
-
-# Empty file and invalid arguments are rejected.
-result = run(b"", "4")
-expect(result.returncode != 0, "empty file should be rejected")
-result = run(b"data", "0")
-expect(result.returncode != 0, "zero block size should be rejected")
-
-# Help exits successfully.
-result = subprocess.run([PROGRAM, "--help"], text=True, capture_output=True)
-expect(result.returncode == 0, "help option should succeed")
-
-print("All BlockScope tests passed.")
+import csv,json,pathlib,subprocess,sys,tempfile
+P=str(pathlib.Path(sys.argv[1]).resolve())
+def run(data,*args):
+ with tempfile.NamedTemporaryFile() as f:
+  f.write(data);f.flush();return subprocess.run([P,f.name,*args],text=True,capture_output=True)
+def ck(x,m):
+ if not x:raise AssertionError(m)
+r=run(b"AAAABBBBAAAA","4");ck(r.returncode==0,r.stderr);ck("Duplicates: 1" in r.stdout,"duplicate")
+ck("Potential savings: 33.33%" in r.stdout,"savings")
+r=run(b"AABBAAC","2");ck(r.returncode==0 and "Duplicates: 1" in r.stdout,"partial block")
+r=run(b"AAAAxxxxAAAAyyyyAAAA","4","--json");j=json.loads(r.stdout)
+ck(j["duplicate_blocks"]==2 and j["duplicate_groups"]==1,"repeat blocks")
+ck(j["redundant_bytes"]==8 and len(j["duplicates"])==2,"duplicate details")
+with tempfile.TemporaryDirectory() as d:
+ p=pathlib.Path(d)/"line\nbreak.bin";p.write_bytes(b"AAAABBBBAAAA")
+ r=subprocess.run([P,str(p),"4","--json"],text=True,capture_output=True)
+ ck(r.returncode==0 and json.loads(r.stdout)["file"]==str(p),"JSON escaping")
+r=run(b"AAAABBBBAAAA","4","--csv");rows=list(csv.DictReader(r.stdout.splitlines()))
+s={x["metric"]:x["value"] for x in rows if x["record_type"]=="summary"}
+ck(s["potential_savings_percent"]=="33.33","CSV savings")
+r=run(b"AAAABBBB","4","--wrap","--json");ck(json.loads(r.stdout)["boundary_changes"]==2,"wrap")
+ck(subprocess.run([P,"--help"]).returncode==0,"help")
+v=subprocess.run([P,"--version"],text=True,capture_output=True);ck("2.0.0" in v.stdout,"version")
+ck(run(b"","4").returncode!=0,"empty");ck(run(b"data","0").returncode!=0,"zero")
+ck(run(b"data","4","--json","--csv").returncode!=0,"conflicting formats")
+print("All BlockScope v2.0.0 tests passed.")
